@@ -52,6 +52,8 @@ export function EditorShell({ children }: { children: React.ReactNode }) {
       <button
         onClick={toggleMenu}
         aria-label={menuOpen ? 'Close menu' : 'Open menu'}
+        aria-expanded={menuOpen}
+        aria-controls="app-menu"
         className="dot-btn"
         style={{
           position: 'fixed',

@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSession, signIn, signOut } from 'next-auth/react'
 import { useRouter, usePathname } from 'next/navigation'
 import { useUIStore } from '@/store/ui'
@@ -18,6 +18,9 @@ import { Folder, FileText, ChevronLeft } from 'lucide-react'
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 type Level = 'main' | 'open-drive' | 'settings'
+
+/** How many recent documents the main level lists before it starts to crowd. */
+const RECENT_LIMIT = 5
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -43,37 +46,11 @@ function getPreview(content: unknown): string {
   return walk(content as Record<string, unknown>).trim()
 }
 
-// ── Item styles ───────────────────────────────────────────────────────────────
-
-const ITEM: React.CSSProperties = {
-  display: 'block',
-  width: '100%',
-  background: 'none',
-  border: 'none',
-  padding: '0.15em 0',
-  textAlign: 'left',
-  cursor: 'pointer',
-  fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-  fontSize: '28px',
-  fontWeight: 400,
-  letterSpacing: '-0.04em',
-  lineHeight: 1.25,
-  color: 'var(--fg)',
-  transition: 'opacity 120ms',
-}
-
-const SUB_ITEM: React.CSSProperties = {
-  ...ITEM,
-  opacity: 0.55,
-}
-
 // ── AppSidebar ────────────────────────────────────────────────────────────────
 
 export function AppSidebar() {
   const { menuOpen, closeMenu } = useUIStore()
   const [level, setLevel] = useState<Level>('main')
-  const [openExpanded, setOpenExpanded] = useState(false)
-  const [saveExpanded, setSaveExpanded] = useState(false)
   const [driveFiles, setDriveFiles] = useState<DriveFile[]>([])
   const [driveLoading, setDriveLoading] = useState(false)
   const [driveError, setDriveError] = useState<string | null>(null)
@@ -94,7 +71,7 @@ export function AppSidebar() {
   const paperFormat = useFormatStore((s) => s.paperFormat)
   const setPaperFormat = useFormatStore((s) => s.setPaperFormat)
 
-  const { activeWriteId, activeFormatId, createDoc, setActiveWrite, setActiveFormat } = useDocumentsStore()
+  const { docs, activeWriteId, activeFormatId, createDoc, setActiveWrite, setActiveFormat } = useDocumentsStore()
   const activeDocId = isWrite ? activeWriteId : activeFormatId
   const { linkFile, getDriveId } = useDriveStore()
   const linkedDriveId = activeDocId ? getDriveId(activeDocId) : null
@@ -102,9 +79,19 @@ export function AppSidebar() {
   const { data: session } = useSession()
   const token = session?.accessToken as string | undefined
 
-  // Reset to main level when sidebar closes
+  // Reset to the main level once the close animation has finished, so the
+  // level swap isn't visible mid-slide. Clearing the timer on re-open keeps a
+  // fast close/open from snapping an already-visible panel back to 'main'.
+  const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
-    if (!menuOpen) setTimeout(() => { setLevel('main'); setOpenExpanded(false); setSaveExpanded(false) }, 300)
+    if (menuOpen) {
+      if (resetTimer.current) clearTimeout(resetTimer.current)
+      return
+    }
+    resetTimer.current = setTimeout(() => setLevel('main'), 300)
+    return () => {
+      if (resetTimer.current) clearTimeout(resetTimer.current)
+    }
   }, [menuOpen])
 
   // ── Actions ───────────────────────────────────────────────────────────────
@@ -230,106 +217,156 @@ export function AppSidebar() {
     } catch (e) { setDriveError((e as Error).message) }
   }, [token, setWriteContent, setWriteTitle, activeDocId, linkFile, router, closeMenu])
 
+  const handleRecent = useCallback((doc: { id: string; mode: string }) => {
+    if (doc.mode === 'write') { setActiveWrite(doc.id); router.push('/write') }
+    else { setActiveFormat(doc.id); router.push('/format') }
+    window.scrollTo({ top: 0, behavior: 'instant' })
+    // On a phone the panel covers the document, so get out of the way.
+    if (window.innerWidth <= 768) closeMenu()
+  }, [setActiveWrite, setActiveFormat, router, closeMenu])
+
+  // ── Derived ───────────────────────────────────────────────────────────────
+
+  const recent = [...docs].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, RECENT_LIMIT)
+  const currentFolder = folderStack[folderStack.length - 1]
+
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div
+    <aside
+      id="app-menu"
+      className="sb"
+      data-open={menuOpen}
       data-lenis-prevent
-      style={{
-        position: 'fixed',
-        top: 0,
-        right: 0,
-        bottom: 0,
-        width: 'var(--sidebar-width)',
-        zIndex: 100,
-        background: 'var(--sidebar-bg)',
-        transform: menuOpen ? 'translateX(0)' : 'translateX(100%)',
-        transition: 'transform 280ms cubic-bezier(0.4, 0, 0.2, 1)',
-        display: 'flex',
-        flexDirection: 'column',
-        overflowY: 'auto',
-        overflowX: 'hidden',
-      }}
+      aria-label="Menu"
+      aria-hidden={!menuOpen}
+      // Keeps the off-screen panel out of the tab order while it is closed.
+      inert={!menuOpen}
     >
-      <div className="sidebar-inner" style={{ padding: '18vh 32px 48px 48px', flex: 1 }}>
+      <div className="sb-inner">
 
         {/* ── Main level ── */}
         {level === 'main' && (
-          <nav style={{ display: 'flex', flexDirection: 'column' }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.1em', paddingBottom: '2em' }}>
-              <MenuItem onClick={handleNew}>New</MenuItem>
-              <MenuItem onClick={() => { setOpenExpanded(v => !v); setSaveExpanded(false) }}>Open</MenuItem>
-              {openExpanded && (
-                <>
-                  <SubItem onClick={handleOpenDevice}>Open from Device</SubItem>
-                  <SubItem onClick={handleOpenDrive}>Open from Cloud</SubItem>
-                </>
+          <>
+            <nav className="sb-section" aria-label="Document">
+              <h2 className="sb-label">Document</h2>
+              <button className="sb-row" onClick={handleNew}>
+                <span className="sb-row-label">New</span>
+              </button>
+              <div className="sb-row sb-row-static">
+                <span className="sb-row-label">Open</span>
+                <span className="sb-actions">
+                  <button className="sb-action" onClick={handleOpenDevice}>Device</button>
+                  <button className="sb-action" onClick={handleOpenDrive}>
+                    {session ? 'Cloud' : 'Cloud ↗'}
+                  </button>
+                </span>
+              </div>
+              <div className="sb-row sb-row-static">
+                <span className="sb-row-label">Save</span>
+                <span className="sb-actions">
+                  {status
+                    ? <span className="sb-action" aria-live="polite">{status}</span>
+                    : (
+                      <>
+                        <button className="sb-action" onClick={handleSaveDevice}>Device</button>
+                        <button className="sb-action" onClick={handleSaveCloud}>
+                          {session ? 'Cloud' : 'Cloud ↗'}
+                        </button>
+                      </>
+                    )}
+                </span>
+              </div>
+            </nav>
+
+            <div className="sb-section">
+              <h2 className="sb-label">{isWrite ? 'Write mode' : 'Format mode'}</h2>
+              <button className="sb-row" onClick={handleFormat}>
+                <span className="sb-row-label">
+                  {isWrite ? 'Switch to Format' : 'Switch to Write'}
+                </span>
+              </button>
+              {!isWrite && (
+                <button className="sb-row" onClick={handlePrint}>
+                  <span className="sb-row-label">Print / PDF</span>
+                </button>
               )}
-              <MenuItem onClick={() => { setSaveExpanded(v => !v); setOpenExpanded(false) }}>Save</MenuItem>
-              {saveExpanded && (
-                <>
-                  <SubItem onClick={handleSaveDevice}>Save to Device</SubItem>
-                  <SubItem onClick={handleSaveCloud}>{status || 'Save to Cloud'}</SubItem>
-                </>
+              <button className="sb-row" onClick={() => setLevel('settings')}>
+                <span className="sb-row-label">Settings</span>
+              </button>
+            </div>
+
+            {recent.length > 0 && (
+              <nav className="sb-section" aria-label="Recent documents">
+                <h2 className="sb-label">Recent</h2>
+                {recent.map((doc) => {
+                  const isActive = isWrite
+                    ? (doc.mode === 'write' && doc.id === activeWriteId)
+                    : (doc.mode === 'format' && doc.id === activeFormatId)
+                  return (
+                    <button
+                      key={doc.id}
+                      className="sb-recent"
+                      aria-current={isActive}
+                      onClick={() => handleRecent(doc)}
+                    >
+                      <span className="sb-recent-title">{doc.title || 'untitled'}</span>
+                      <span className="sb-recent-meta">
+                        {doc.mode === 'format' ? 'fmt · ' : ''}{dateLabel(doc.updatedAt)}
+                      </span>
+                    </button>
+                  )
+                })}
+              </nav>
+            )}
+
+            <nav className="sb-section" aria-label="App">
+              <hr className="sb-rule" />
+              <button className="sb-row" onClick={() => { router.push('/about'); closeMenu() }}>
+                <span className="sb-row-label">About</span>
+              </button>
+              {session?.user?.email && (
+                <button className="sb-row" onClick={() => signOut()}>
+                  <span className="sb-row-label">Sign out</span>
+                  <span className="sb-recent-meta">{session.user.email}</span>
+                </button>
               )}
-              <MenuItem onClick={handleFormat}>{isWrite ? 'Format' : 'Write'}</MenuItem>
-              {!isWrite && <MenuItem onClick={handlePrint}>Print / PDF</MenuItem>}
-            </div>
-            <div style={{ borderTop: '1px solid var(--subtle)', paddingTop: '2em', display: 'flex', flexDirection: 'column', gap: '0.1em' }}>
-              <MenuItem onClick={() => setLevel('settings')}>Settings</MenuItem>
-              <MenuItem onClick={() => { router.push('/about'); closeMenu() }}>About</MenuItem>
-            </div>
-          </nav>
+            </nav>
+          </>
         )}
 
-        {/* ── Open Drive file list ── */}
+        {/* ── Open from Cloud: Drive browser ── */}
         {level === 'open-drive' && (
           <SubLevel
-            title={folderStack[folderStack.length - 1].name}
+            title={currentFolder.name}
             onBack={folderStack.length > 1 ? handleFolderBack : () => setLevel('main')}
           >
-            {driveLoading && <Hint>loading…</Hint>}
-            {driveError && <Hint>{driveError}</Hint>}
-            {!driveLoading && driveFiles.length === 0 && !driveError && (
-              <Hint>empty</Hint>
+            {driveLoading && <p className="sb-hint">loading…</p>}
+            {driveError && <p className="sb-hint">{driveError}</p>}
+            {!driveLoading && !driveError && driveFiles.length === 0 && (
+              <p className="sb-hint">empty</p>
             )}
-            {!driveLoading && driveFiles.length > 0 && (
-              <div style={{ marginTop: '0.5rem' }}>
-                {driveFiles.map((f, i) => (
-                  <DriveRow
-                    key={f.id}
-                    file={f}
-                    isActive={f.id === linkedDriveId}
-                    isLast={i === driveFiles.length - 1}
-                    onClick={() =>
-                      f.mimeType === 'application/vnd.google-apps.folder'
-                        ? handleOpenFolder(f)
-                        : handleOpenFile(f)
-                    }
-                  />
-                ))}
-              </div>
-            )}
-            {session?.user?.email && (
-              <div style={{ marginTop: '2rem' }}>
-                <button
-                  onClick={() => signOut()}
-                  style={{ ...SUB_ITEM, fontSize: '13px', opacity: 0.4 }}
-                >
-                  sign out ({session.user.email})
-                </button>
-              </div>
-            )}
+            {!driveLoading && driveFiles.map((f) => (
+              <DriveRow
+                key={f.id}
+                file={f}
+                isActive={f.id === linkedDriveId}
+                onClick={() =>
+                  f.mimeType === 'application/vnd.google-apps.folder'
+                    ? handleOpenFolder(f)
+                    : handleOpenFile(f)
+                }
+              />
+            ))}
           </SubLevel>
         )}
-
 
         {/* ── Settings ── */}
         {level === 'settings' && (
           <SubLevel title="Settings" onBack={() => setLevel('main')}>
             <SettingRow label="Text size">
               <PillGroup
-                options={[{ value: 'small', label: 'Small' }, { value: 'medium', label: 'Medium' }, { value: 'large', label: 'Big' }]}
+                options={[{ value: 'small', label: 'S' }, { value: 'medium', label: 'M' }, { value: 'large', label: 'L' }]}
                 value={fontSize}
                 onChange={(v) => setFontSize(v as SizeOption)}
               />
@@ -355,73 +392,44 @@ export function AppSidebar() {
                 onChange={(v) => setTheme(v as Theme)}
               />
             </SettingRow>
+            {!isWrite && (
+              <SettingRow label="Paper">
+                <PillGroup
+                  options={[{ value: 'a4', label: 'A4' }, { value: 'letter', label: 'Letter' }, { value: 'none', label: 'Off' }]}
+                  value={paperFormat}
+                  onChange={(v) => setPaperFormat(v as PaperFormat)}
+                />
+              </SettingRow>
+            )}
+
+            <hr className="sb-rule" />
+
             <SettingRow label="Highlight paragraph">
-              <Toggle value={focusModeStore} onChange={setFocusMode} />
+              <Toggle value={focusModeStore} onChange={setFocusMode} label="Highlight paragraph" />
             </SettingRow>
             {isWrite && (
               <SettingRow label="Typewriter mode">
-                <Toggle value={typewriterMode} onChange={setTypewriterMode} />
+                <Toggle value={typewriterMode} onChange={setTypewriterMode} label="Typewriter mode" />
               </SettingRow>
             )}
             <SettingRow label="Mark word classes">
-              <Toggle value={posHighlight} onChange={setPosHighlight} />
+              <Toggle value={posHighlight} onChange={setPosHighlight} label="Mark word classes" />
             </SettingRow>
             <SettingRow label="Word count">
-              <Toggle value={showWordCount} onChange={setShowWordCount} />
+              <Toggle value={showWordCount} onChange={setShowWordCount} label="Word count" />
             </SettingRow>
             <SettingRow label="Grammar check">
-              <Toggle value={grammarCheck} onChange={setGrammarCheck} />
+              <Toggle value={grammarCheck} onChange={setGrammarCheck} label="Grammar check" />
             </SettingRow>
-
-            {/* ── Format-only: Page settings ── */}
-            {!isWrite && (
-              <>
-                <SettingRow label="Paper">
-                  <PillGroup
-                    options={[{ value: 'a4', label: 'A4' }, { value: 'letter', label: 'Letter' }, { value: 'none', label: 'Off' }]}
-                    value={paperFormat}
-                    onChange={(v) => setPaperFormat(v as PaperFormat)}
-                  />
-                </SettingRow>
-              </>
-            )}
           </SubLevel>
         )}
 
       </div>
-    </div>
+    </aside>
   )
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
-
-function SubItem({ children, onClick }: { children: React.ReactNode; onClick: () => void }) {
-  const [hovered, setHovered] = useState(false)
-  return (
-    <button
-      onClick={onClick}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      style={{ ...ITEM, paddingLeft: '1.1em', opacity: hovered ? 0.7 : 0.38 }}
-    >
-      {children}
-    </button>
-  )
-}
-
-function MenuItem({ children, onClick }: { children: React.ReactNode; onClick: () => void }) {
-  const [hovered, setHovered] = useState(false)
-  return (
-    <button
-      onClick={onClick}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      style={{ ...ITEM, opacity: hovered ? 1 : 0.45 }}
-    >
-      {children}
-    </button>
-  )
-}
 
 function SubLevel({
   title,
@@ -433,192 +441,73 @@ function SubLevel({
   children: React.ReactNode
 }) {
   return (
-    <div>
-      <button
-        onClick={onBack}
-        style={{
-          fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-          fontSize: '28px',
-          fontWeight: 400,
-          letterSpacing: '-0.04em',
-          lineHeight: 1.25,
-          color: 'var(--fg)',
-          background: 'none',
-          border: 'none',
-          cursor: 'pointer',
-          padding: 0,
-          display: 'flex',
-          alignItems: 'center',
-          gap: '4px',
-          marginBottom: '1.25rem',
-          opacity: 0.75,
-        }}
-      >
-        <ChevronLeft size={22} strokeWidth={1.5} style={{ flexShrink: 0, marginLeft: '-4px' }} />
+    <div className="sb-section">
+      <button className="sb-back" onClick={onBack}>
+        <ChevronLeft size={17} strokeWidth={1.75} />
         {title}
       </button>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.1em' }}>
-        {children}
-      </div>
-    </div>
-  )
-}
-
-function Hint({ children }: { children: React.ReactNode }) {
-  return (
-    <p style={{
-      fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-      fontSize: '14px',
-      color: 'var(--muted)',
-      opacity: 0.6,
-      margin: '0.5rem 0',
-    }}>
       {children}
-    </p>
+    </div>
   )
 }
 
 function DriveRow({
   file,
   isActive,
-  isLast,
   onClick,
 }: {
   file: DriveFile
   isActive: boolean
-  isLast: boolean
   onClick: () => void
 }) {
-  const [hovered, setHovered] = useState(false)
   const isFolder = file.mimeType === 'application/vnd.google-apps.folder'
   const sizeKb = file.size ? `${Math.round(parseInt(file.size) / 1024) || 1} kb` : null
   const time = dateLabel(new Date(file.modifiedTime).getTime())
 
-  const labelStyle: React.CSSProperties = {
-    fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-    fontSize: '14px',
-    lineHeight: 1.3,
-    color: 'var(--muted)',
-    whiteSpace: 'nowrap',
-    flexShrink: 0,
-  }
-
   return (
-    <div>
-      <button
-        onClick={onClick}
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          width: '100%',
-          background: isActive ? 'var(--item-active)' : hovered ? 'var(--item-hover)' : 'none',
-          border: 'none',
-          borderRadius: '6px',
-          padding: '11px 10px',
-          textAlign: 'left',
-          cursor: 'pointer',
-          transition: 'background 120ms',
-        }}
-      >
-        {/* Icon */}
-        <span style={{ color: 'var(--muted)', flexShrink: 0, display: 'flex', alignItems: 'center' }}>
-          {isFolder
-            ? <Folder size={15} strokeWidth={1.5} />
-            : <FileText size={15} strokeWidth={1.5} />
-          }
-        </span>
-
-        {/* Filename */}
-        <span style={{
-          fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-          fontSize: '14px',
-          lineHeight: 1.3,
-          fontWeight: 500,
-          color: 'var(--fg)',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          flex: 1,
-          minWidth: 0,
-        }}>
-          {file.name}
-        </span>
-
-        {/* Size + time */}
-        {!isFolder && (
-          <span style={{ ...labelStyle, display: 'flex', gap: '8px' }}>
-            {sizeKb && <span>{sizeKb}</span>}
-            <span>{time}</span>
-          </span>
-        )}
-        {isFolder && (
-          <span style={labelStyle}>{time}</span>
-        )}
-      </button>
-      {!isLast && (
-        <div style={{ height: '1px', background: 'var(--subtle)', margin: '0 10px' }} />
-      )}
-    </div>
+    <button className="sb-file" aria-current={isActive} onClick={onClick}>
+      <span className="sb-file-icon">
+        {isFolder
+          ? <Folder size={14} strokeWidth={1.75} />
+          : <FileText size={14} strokeWidth={1.75} />
+        }
+      </span>
+      <span className="sb-file-name">{file.name}</span>
+      <span className="sb-file-meta">
+        {!isFolder && sizeKb ? `${sizeKb} · ` : ''}{time}
+      </span>
+    </button>
   )
 }
 
 function SettingRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div style={{
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      padding: '0.4em 0',
-      gap: '16px',
-    }}>
-      <span style={{
-        fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-        fontSize: '28px',
-        fontWeight: 400,
-        letterSpacing: '-0.04em',
-        lineHeight: 1.25,
-        color: 'var(--fg)',
-        opacity: 0.45,
-        whiteSpace: 'nowrap',
-      }}>
-        {label}
-      </span>
-      <div style={{ flexShrink: 0 }}>
-        {children}
-      </div>
+    <div className="sb-setting">
+      <span className="sb-setting-label">{label}</span>
+      {children}
     </div>
   )
 }
 
-function Toggle({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
+function Toggle({
+  value,
+  onChange,
+  label,
+}: {
+  value: boolean
+  onChange: (v: boolean) => void
+  label: string
+}) {
   return (
-    <div
+    <button
+      type="button"
+      className="sb-toggle"
+      role="switch"
+      aria-checked={value}
+      aria-pressed={value}
+      aria-label={label}
       onClick={() => onChange(!value)}
-      style={{
-        width: '44px',
-        height: '24px',
-        borderRadius: '100px',
-        background: value ? 'var(--muted)' : 'var(--subtle)',
-        position: 'relative',
-        cursor: 'pointer',
-        transition: 'background 150ms',
-        flexShrink: 0,
-      }}
-    >
-      <div style={{
-        position: 'absolute',
-        top: '3px',
-        left: value ? '23px' : '3px',
-        width: '18px',
-        height: '18px',
-        borderRadius: '50%',
-        background: value ? 'var(--bg)' : 'var(--muted)',
-        transition: 'left 150ms',
-      }} />
-    </div>
+    />
   )
 }
 
@@ -632,32 +521,14 @@ function PillGroup({
   onChange: (v: string) => void
 }) {
   return (
-    <div style={{
-      display: 'flex',
-      background: 'var(--subtle)',
-      borderRadius: '100px',
-      padding: '3px',
-      gap: '2px',
-      minWidth: '216px',
-    }}>
+    <div className="sb-pills">
       {options.map((opt) => (
         <button
           key={opt.value}
+          type="button"
+          className="sb-pill"
+          aria-pressed={value === opt.value}
           onClick={() => onChange(opt.value)}
-          style={{
-            flex: 1,
-            background: value === opt.value ? 'var(--muted)' : 'transparent',
-            color: value === opt.value ? 'var(--bg)' : 'var(--fg)',
-            border: 'none',
-            borderRadius: '100px',
-            padding: '7px 0',
-            fontSize: '13px',
-            fontFamily: "'Helvetica Neue', Helvetica, Arial, sans-serif",
-            cursor: 'pointer',
-            transition: 'background 120ms, color 120ms',
-            whiteSpace: 'nowrap',
-            textAlign: 'center',
-          }}
         >
           {opt.label}
         </button>
