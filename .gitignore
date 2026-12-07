@@ -39,3 +39,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# impeccable design-hook local cache (per-session, absolute paths)
+.impeccable/hook.cache.json
